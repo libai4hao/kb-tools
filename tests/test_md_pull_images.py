@@ -196,6 +196,19 @@ Inline `![inline](https://example.test/inline.png)` should be ignored.
             "https://example.test/a.png", "https://example.test/b.png"
         })
 
+    def test_svg_with_doctype_is_still_an_image(self):
+        # SVG 1.1 规范允许 <!DOCTYPE svg ...> prolog，不能据此把它当成 HTML 拒掉
+        svg = (
+            b'<?xml version="1.0" encoding="UTF-8"?>\n'
+            b'<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" '
+            b'"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">\n'
+            b'<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"></svg>'
+        )
+        self.assertEqual(pull_images._detect_image_extension(svg), ".svg")
+        # 真 HTML 页面（哪怕内嵌 <svg>）仍要拒绝
+        html = b"<!DOCTYPE html>\n<html><body><svg></svg></body></html>"
+        self.assertEqual(pull_images._detect_image_extension(html), "")
+
     def test_retry_after_supports_seconds_and_http_date(self):
         now = datetime(2026, 11, 22, 1, 0, 0, tzinfo=timezone.utc)
         future = now + timedelta(seconds=75)
@@ -939,6 +952,38 @@ class IncrementalRunTest(unittest.TestCase):
             self.assertEqual(code, 1, output)
             self.assertIn("文件在运行期间被修改", output)
             self.assertEqual(md.read_text(encoding="utf-8"), original)
+
+    def test_rewrite_skipped_when_file_changes_between_read_and_stat(self):
+        # 回归：expected_stat 若在 read_text 之后才采集，「读取→取签名」窗口内
+        # 的外部修改会被签名吸收，回写时误判为未变化并覆盖外部改动。
+        with tempfile.TemporaryDirectory() as work, _single_image_server() as base:
+            md = Path(work) / "race.md"
+            md.write_text(f"![a]({base}/pic/a.png)\n", encoding="utf-8")
+            real_read = pull_images.read_text
+            external = "外部编辑的内容，长度与原文不同\n"
+
+            def racy_read(path):
+                text = real_read(path)
+                # 模拟编辑器恰好在「读取之后、取签名之前」写盘
+                path.write_text(external, encoding="utf-8")
+                return text
+
+            args = pull_images.build_parser().parse_args(
+                [str(md), "--rewrite", "--allow-private-addresses", "-q"]
+            )
+            buffer = io.StringIO()
+            with mock.patch("md_pull_images.read_text", side_effect=racy_read), \
+                    redirect_stdout(buffer):
+                report = pull_images.process_file(
+                    md, Path(work) / "race.assets", args, {}
+                )
+            self.assertEqual(
+                md.read_text(encoding="utf-8"), external,
+                "读取与取签名之间的外部修改不得被回写覆盖",
+            )
+            self.assertFalse(report.rewritten)
+            self.assertTrue(report.failed)
+            self.assertIn("文件在运行期间被修改", report.failed[0][1])
 
 
 class SiteSuffixTest(unittest.TestCase):

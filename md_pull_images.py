@@ -896,8 +896,10 @@ def _detect_image_extension(data: bytes) -> str:
     if len(data) >= 16 and data[4:8] == b"ftyp" and data[8:12] in (b"avif", b"avis"):
         return ".avif"
     sample = data[:8192].lstrip(b"\xef\xbb\xbf\x00\t\r\n ")
+    # 只有真 HTML 页面（<!DOCTYPE html> / <html>）才要拒绝；SVG 1.1 自己的
+    # <!DOCTYPE svg ...> prolog 是合法图片头，不能据此误拒。
     if re.search(rb"<svg(?:\s|>)", sample, re.IGNORECASE) and not re.search(
-        rb"<(?:html|!doctype)\b", sample, re.IGNORECASE
+        rb"<(?:html\b|!doctype\s+html)", sample, re.IGNORECASE
     ):
         return ".svg"
     return ""
@@ -1208,8 +1210,10 @@ def process_file(
     throttle: "HostThrottle | None" = None,
     public_suffixes: set[str] | None = None,
 ) -> FileReport:
-    text = read_text(md_path)
+    # 签名必须在 read_text 之前采集：「读取→取签名」窗口内的外部修改
+    # 才能被回写前的比对发现，否则会被签名吸收，回写覆盖外部改动。
     expected_stat = _file_signature(md_path)
+    text = read_text(md_path)
     hits = iter_hits(text)
     report = FileReport(md_path, assets_dir)
 
