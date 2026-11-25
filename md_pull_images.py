@@ -730,6 +730,8 @@ def _collision_name(name: str, url: str, assets_dir: Path,
         key = _path_key(candidate)
         owner = owners.get(candidate.name.casefold()) or used_names.get(key)
         if owner == url:
+            # 批内复用：本 URL 之前已占下这个候选名（used_names 跨文件持久，
+            # 前一文件在保留名字后才失败时就会命中这里），直接沿用。
             return candidate
         if owner is None and not candidate.exists():
             return candidate
@@ -762,12 +764,9 @@ def _select_asset_target(
         return target, False
 
     if target.exists():
-        is_recorded_for_url = recorded_name == candidate_name and owner == url
-        if is_recorded_for_url:
-            if not overwrite:
-                return target, True
-            return target, False
         if owner == url:
+            # manifest 已登记（recorded 命中）或本批已占用，两种情况都复用
+            # 既有文件：未指定 --overwrite 就跳过下载。
             if not overwrite:
                 return target, True
             return target, False
@@ -1329,10 +1328,13 @@ def process_file(
         try:
             _save_manifest(assets_dir, manifest)
         except OSError as exc:
+            # 清单没写成功 = 这批文件没有登记。留着会变成孤儿：下次运行
+            # 冲突改名、prune 也够不到，所以本次落盘的一律删掉。
             for url, target in successfully_written:
                 mapping.pop(url, None)
                 if target.name in report.downloaded:
                     report.downloaded.remove(target.name)
+                _unlink_quiet(target)
                 report.failed.append((url, f"资产清单写入失败: {type(exc).__name__}: {exc}"))
 
     # 回写 Markdown

@@ -440,6 +440,60 @@ class RewriteAndCollisionTest(unittest.TestCase):
                     server.shutdown()
                     server.server_close()
 
+    def test_backup_preserves_first_rewrite_and_is_not_overwritten(self):
+        # --backup：回写前把原文存成 .md.bak；备份已存在时不得被二次覆盖
+        with tempfile.TemporaryDirectory() as work, _second_server() as base:
+            md = Path(work) / "bak.md"
+            original = f"![a]({base}/pic/0.png)\n"
+            md.write_text(original, encoding="utf-8")
+            self.assertEqual(self._run(str(md), "--rewrite", "--backup").returncode, 0)
+            bak = Path(work) / "bak.md.bak"
+            self.assertTrue(bak.is_file())
+            self.assertEqual(bak.read_text(encoding="utf-8"), original)
+            self.assertIn("![a](bak.assets/0.png)", md.read_text(encoding="utf-8"))
+
+            with md.open("a", encoding="utf-8") as fh:
+                fh.write(f"![b]({base}/pic/1.png)\n")
+            self.assertEqual(self._run(str(md), "--rewrite", "--backup").returncode, 0)
+            self.assertEqual(
+                bak.read_text(encoding="utf-8"), original,
+                "第二次回写不得覆盖首份备份",
+            )
+            self.assertIn("![b](bak.assets/1.png)", md.read_text(encoding="utf-8"))
+
+    def test_directory_mode_same_stem_subdirs_share_assets_bucket(self):
+        # 目录模式 + --assets-dir 按 md 文件名（stem）分桶：不同子目录的同名
+        # md 共享一个 assets 桶，同名 URL 只下载一次。
+        with tempfile.TemporaryDirectory() as work, _second_server() as base:
+            sub1 = Path(work) / "sub1"
+            sub2 = Path(work) / "sub2"
+            sub1.mkdir()
+            sub2.mkdir()
+            (sub1 / "note.md").write_text(f"![a]({base}/pic/0.png)\n", encoding="utf-8")
+            (sub2 / "note.md").write_text(
+                f"![a]({base}/pic/0.png)\n![b]({base}/pic/1.png)\n", encoding="utf-8"
+            )
+            _TrackingHandler.reset()
+            bucket = Path(work) / "bucket"
+            proc = self._run(str(work), "--rewrite", "--assets-dir", str(bucket), "-q")
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+
+            shared = bucket / "note"
+            self.assertTrue(shared.is_dir())
+            self.assertFalse((sub1 / "note.assets").exists())
+            self.assertFalse((sub2 / "note.assets").exists())
+            # 0.png 只请求一次（sub2 复用 sub1 的下载），两次请求 = 0.png + 1.png
+            self.assertEqual(len(_TrackingHandler.starts), 2, _TrackingHandler.starts)
+            self.assertTrue((shared / "0.png").is_file())
+            self.assertTrue((shared / "1.png").is_file())
+            manifest = json.loads((shared / MANIFEST_NAME).read_text(encoding="utf-8"))
+            self.assertEqual(
+                manifest["files"],
+                {f"{base}/pic/0.png": "0.png", f"{base}/pic/1.png": "1.png"},
+            )
+            self.assertIn("bucket/note/0.png", (sub1 / "note.md").read_text(encoding="utf-8"))
+            self.assertIn("bucket/note/1.png", (sub2 / "note.md").read_text(encoding="utf-8"))
+
     def test_cli_rejects_invalid_numeric_options(self):
         with tempfile.TemporaryDirectory() as work:
             md = Path(work) / "empty.md"
@@ -793,6 +847,27 @@ class ManifestMaintenanceTest(unittest.TestCase):
             stamp = datetime.fromisoformat(payload["seen"][url])
             self.assertIsNotNone(stamp.tzinfo)
             self.assertLess(abs((datetime.now(timezone.utc) - stamp).total_seconds()), 600)
+
+    def test_manifest_save_failure_deletes_freshly_written_images(self):
+        # 回归：清单写失败时，本次落盘的图片必须一并删除。否则磁盘上留下
+        # 无登记的孤儿文件——下次运行会冲突改名，prune 也够不到它们。
+        with tempfile.TemporaryDirectory() as work, _single_image_server() as base:
+            md = Path(work) / "orphan.md"
+            original = f"![a]({base}/pic/a.png)\n"
+            md.write_text(original, encoding="utf-8")
+            buffer = io.StringIO()
+            with mock.patch("md_pull_images._save_manifest",
+                            side_effect=OSError(28, "No space left on device")), \
+                    redirect_stdout(buffer):
+                code = pull_images.main([str(md), "--allow-private-addresses"])
+            output = buffer.getvalue()
+            self.assertEqual(code, 1, output)
+            self.assertIn("资产清单写入失败", output)
+            self.assertFalse(
+                (Path(work) / "orphan.assets" / "a.png").exists(),
+                "清单写失败后不应留下未登记的孤儿图片",
+            )
+            self.assertEqual(md.read_text(encoding="utf-8"), original)
 
     def test_prune_manifest_drops_missing_and_stale_records(self):
         with tempfile.TemporaryDirectory() as work, _single_image_server() as base:
