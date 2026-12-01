@@ -11,6 +11,7 @@
 | 工具 | 作用 |
 | --- | --- |
 | [`md_pull_images.py`](#md_pull_imagespy) | 把 Markdown 里的远程图片拉到本地，可选回写成本地相对链接 |
+| [`ingest_dir.py`](#ingest_dirpy) | 混合格式语料目录的转换编排：PDF 交给 pdf2md、HTML 交给 html2md，再发一份 plan 草稿 |
 
 ---
 
@@ -185,13 +186,97 @@ python md_pull_images.py 排序算法.md --rewrite \
 
 ---
 
+## ingest_dir.py
+
+### 解决什么问题
+
+一次导入往往是一个「混合格式的原始语料目录」：十几份 PDF、几个网页剪藏、若干已有 md。`pdf2md` 只管 PDF，`html-md-toolkit` 只管 HTML，`note-vault-pipeline` 只管已经成型的 md，中间那层「按格式分派、汇总结果、发一份迁移计划」以前靠一次性脚本，导一次写一次。
+
+`ingest_dir.py` 就是这层薄编排：**只调度，不转换**。内容仍由各自的专用工具产出，本脚本只负责分派、验收、记台账、生成计划草稿。
+
+### 做什么
+
+| 源 | 动作 | 产物 |
+| --- | --- | --- |
+| `.pdf` | 整批调用 `pdf2md` 的 `batch_convert.py` | 同目录同名 `.md`（structured 后端另有 `<stem>.images/`） |
+| `.html` / `.htm` | 逐个调用 `html-md-toolkit` 的 `html_to_md.py --verify --check-images` | 同目录同名 `.md` |
+| `.md` | 只登记，不动 | — |
+
+跑完在 `<SRC>` 下留三样东西：
+
+- `.ingest/ingest.jsonl`：逐件台账（源文件 sha256 + 工具源码指纹 + 状态），二次运行据此跳过；
+- `.ingest/pdf2md.jsonl`：pdf2md 自己的逐件日志（backend / gate / chars）；
+- `plan.draft.json`：给 `note-vault-pipeline` 的 `plan.json` 草稿，`topic` 统一填「待分类」等人工改。
+
+### 三条硬契约
+
+1. **不写 frontmatter**：`migrate.py` 会按 plan 统一生成 `tags/date/type`，这里再写一遍一定打架（现网就有一份手工脚本写的是 `type: 剪藏`，与 vault 规范的 `clipping` 不一致）；
+2. **不搬文件、不改链接**：转换器就地写，落位、附件平铺、相对路径重写都交给 `migrate.py`；
+3. **不并发调 OCR**：pdf2md 的页级 OCR 是常驻引擎一页一请求，并发只会抢端口。
+
+### 用法
+
+```bash
+# 预检：格式分布、工具指纹、同名冲突、图片型待人工；零写盘
+python ingest_dir.py <SRC> --pdf2md <pdf2md 目录> --html2md <html-md-toolkit 目录> --check
+
+# 正式跑
+python ingest_dir.py <SRC> --pdf2md <pdf2md 目录> --html2md <html-md-toolkit 目录>
+
+# 忽略台账与已有产物，全部重转
+python ingest_dir.py <SRC> --pdf2md <pdf2md 目录> --force
+
+# 目录里只有 PDF 时不用给 --html2md，反之亦然
+python ingest_dir.py <SRC> --pdf2md <pdf2md 目录>
+```
+
+### 参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `src` | 语料根目录，递归扫描 |
+| `--pdf2md` | pdf2md 仓库目录（含 `batch_convert.py`）；目录里有 PDF 时必填 |
+| `--html2md` | html-md-toolkit 目录（含 `html_to_md.py`，兼容 `脚本/`、`scripts/` 布局）；有 HTML 时必填 |
+| `--pdf-python` | 跑 pdf2md 的解释器；默认当前解释器。pdf2md 需要 3.11 时用 `py -0p` 查到路径再传 |
+| `--html-python` | 跑 html2md 的解释器；默认当前解释器 |
+| `--backend` | pdf2md 的抽取后端：`auto`（默认）/ `builtin` / `structured` / `paddle` |
+| `--check` | 只读预检，不写任何文件 |
+| `--force` | 忽略台账与已有产物，全部重转；也会覆盖已存在的 `plan.draft.json` |
+| `--log` | 台账路径，默认 `<SRC>/.ingest/ingest.jsonl` |
+| `--plan-out` | 计划草稿路径，默认 `<SRC>/plan.draft.json`；已存在且没加 `--force` 时改写 `plan.draft.new.json` |
+| `--no-recursive` | 只处理根目录这一层 |
+| `-v, --verbose` | 逐件打印结果 |
+| `-q, --quiet` | 只打印汇总 |
+
+### 判定与退出码
+
+- PDF 门禁不是 `pass`：记 `gate-fail`，不进 plan；台账保留原判，二次运行不重跑（等价 `--strict` 的判定，但不会把整批重转一遍）。
+- HTML 返回非 0、没生成 md、正文不足 100 个可见字符：记 `failed`，其余文件继续处理。
+- HTML 里搜到 `picture_page_info_list`：记 `manual`，图片型图文要无头浏览器加逐张读图，脚本不自动做。
+- 同一目录的 `a.pdf` 与 `a.html` 会撞同一个 `a.md`：预检直接退出 2，不猜谁优先。
+- 内容完全相同的多个源（sha256 一致）：只留第一份进 `items`，其余进 `skip` 并注明与谁重复。
+- 退出码：`0` 全部就绪；`1` 有失败、门禁不过或需人工；`2` 参数、路径或同名冲突问题。
+
+### 已知边界
+
+- 转换质量完全取决于 pdf2md 与 html2md：截图型 PDF 仍受 WinRT OCR「拿不到坐标、只能启发式合段」的限制；网页分支 A/B 的结构缺陷仍要按 html-md-toolkit 的 SOP 人工复核，脚本不做这层。
+- 台账跳过只看「源文件 sha256 + 工具源码指纹 + 产物存在」，不校验产物是否被手工改过；改过就 `--force`。
+- 转换产物会和源文件并排存在：同目录的 `a.md` 若与 `a.pdf` / `a.html` 同名，会视为转换产物不再单独登记；要保留那份 md，请改名或换目录。
+- 工具指纹取工具目录下所有 `.py` 的 sha256，改一行注释也会让台账失效；PDF 侧重跑时 pdf2md 会跳过已有 md，成本主要是扫描而不是重新 OCR。
+- HTML 侧是逐个进程调用，几百篇会慢；这是为了不把无头浏览器/OCR 之类的状态塞进一个长驻进程。
+- 不做 frontmatter、webp、附件改名、去广告：这些分别在 `migrate.py`、现有 webp 流程和 `strip_ads.py` 里，重复实现只会两套规则打架。
+
+---
+
 ## 目录结构
 
 ```
 kb-tools/
 ├── md_pull_images.py          # 拉取 md 远程图片
+├── ingest_dir.py              # 混合格式目录的转换编排（pdf2md / html2md）
 ├── tests/
-│   └── test_md_pull_images.py # 本地 HTTP 服务做的离线测试
+│   ├── test_md_pull_images.py # 本地 HTTP 服务做的离线测试
+│   └── test_ingest_dir.py     # 桩转换器做的离线测试
 ├── .github/workflows/ci.yml   # Linux/Windows × 3.8/3.11/3.13 测试矩阵
 ├── .gitignore
 ├── LICENSE
@@ -213,6 +298,8 @@ ruff check md_pull_images.py tests/test_md_pull_images.py
 ```
 
 测试覆盖下载与回写、引用式重复引用、代码块与 HTML 属性解析、同名文件冲突与 manifest 幂等、manifest 命中时间与清理规则、`--rewrite-only` 不联网回写、二次运行复用本地图片与缺图补下、回写前的并发修改检测、公共后缀文件追加与非法条目拦截、数值参数边界、图片体积/内容校验、私网与重定向拦截、`Retry-After` 日期解析、URL/站点分桶规范化，以及同源限流和跨源并行；另有一组用例校验 README 参数表与 CLI 参数、默认值保持同步，改参数时文档会跟着报错。离线测试的本地 HTTP 服务显式使用 `--allow-private-addresses`。
+
+`ingest_dir.py` 的测试不依赖真实转换器：在临时目录里生成桩 `batch_convert.py` 与 `html_to_md.py`，覆盖格式分派、目录跳过、预检零写盘、PDF 整批只调一次、HTML 图片型转人工、台账二次运行跳过、`--force` 重转与工具指纹失效、门禁不过的持久化、单件失败不中断、同名冲突与缺工具退出码、计划草稿不覆盖人工修改，以及一次子进程端到端。
 
 CI（`.github/workflows/ci.yml`）在 Ubuntu（3.8 固定跑 ubuntu-22.04，新版 runner 已不再提供 3.8）与 Windows 上跑 Python 3.8、3.11、3.13 三档矩阵，覆盖 README 声明的 3.8+ 最低版本；本地只装了 3.13/3.11 也能靠单测里的 `ast.parse(feature_version=(3, 8))` 兜住语法层面的回退。
 

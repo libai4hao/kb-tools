@@ -1200,13 +1200,20 @@ README = SCRIPT.parent / "README.md"
 
 
 class DocsConsistencyTest(unittest.TestCase):
-    """README 参数表必须与 CLI 同步：改了参数却忘了改文档，会在这里报错。"""
+    """README 参数表必须与 CLI 同步：改了参数却忘了改文档，会在这里报错。
+
+    README 现在不止一个工具，只校验 md_pull_images 这一节，避免把别的工具的参数
+    当成「文档里写了不存在的参数」。
+    """
 
     @classmethod
     def setUpClass(cls):
         cls.parser = pull_images.build_parser()
         cls.actions = {action.dest: action for action in cls.parser._actions}
         cls.readme = README.read_text(encoding="utf-8")
+        start = cls.readme.index("## md_pull_images.py")
+        end = cls.readme.find("\n## ", start + 3)
+        cls.section = cls.readme[start:end if end != -1 else len(cls.readme)]
 
     def test_every_long_option_is_documented_and_no_ghost_option(self):
         options = {
@@ -1216,8 +1223,8 @@ class DocsConsistencyTest(unittest.TestCase):
             if option.startswith("--")
         }
         options.discard("--help")  # argparse 内置，不单独占文档行
-        # README 表格里短选项写在前面（`-o, --assets-dir`），所以整篇扫长选项即可
-        documented = set(re.findall(r"--[a-z][a-z0-9-]*", self.readme))
+        # README 表格里短选项写在前面（`-o, --assets-dir`），所以整节扫长选项即可
+        documented = set(re.findall(r"--[a-z][a-z0-9-]*", self.section))
         self.assertEqual(sorted(options - documented), [], "README 缺少这些参数")
         self.assertEqual(sorted(documented - options), [], "README 写了不存在的参数")
 
@@ -1232,7 +1239,7 @@ class DocsConsistencyTest(unittest.TestCase):
             "max_image_size": (25 * 1024 * 1024, "默认 25 MiB"),
         }
         rows = [
-            line for line in self.readme.splitlines()
+            line for line in self.section.splitlines()
             if line.startswith("| `") and "--" in line
         ]
         for dest, (value, phrase) in cases.items():
