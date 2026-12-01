@@ -8,7 +8,9 @@
     .md         -> 只登记，不动
 
 转换器负责内容，note-vault-pipeline 的 migrate.py 负责落位、frontmatter 与附件。
-本工具刻意不写 frontmatter、不搬文件、不改链接——那三件事重复做一定会打架。
+本工具刻意不生成 frontmatter、不搬文件、不改链接——那三件事重复做一定会打架；
+转换器自带的元数据（html2md 的 title/author/source）原样保留，migrate 会把它们
+转成正文的「> 来源 / > 作者」再重写四字段头。
 
 产物（都在 <SRC> 下）：
     .ingest/ingest.jsonl    逐件台账（幂等依据：sha256 + 工具指纹 + 产物）

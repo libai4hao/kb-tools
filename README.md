@@ -210,7 +210,7 @@ python md_pull_images.py 排序算法.md --rewrite \
 
 ### 三条硬契约
 
-1. **不写 frontmatter**：`migrate.py` 会按 plan 统一生成 `tags/date/type`，这里再写一遍一定打架（现网就有一份手工脚本写的是 `type: 剪藏`，与 vault 规范的 `clipping` 不一致）；
+1. **不生成 frontmatter**：`migrate.py` 会按 plan 统一生成 `tags/date/type`，这里再写一遍一定打架。转换器自带的元数据原样保留——html2md 的 `title/author/source` 会被 `migrate.py` 转成正文开头的「> 来源 / > 作者」，再重写四字段头（现网手工脚本写的是 `type: 剪藏`，与 vault 规范的 `clipping` 不一致，就是没走这条路的后果）；
 2. **不搬文件、不改链接**：转换器就地写，落位、附件平铺、相对路径重写都交给 `migrate.py`；
 3. **不并发调 OCR**：pdf2md 的页级 OCR 是常驻引擎一页一请求，并发只会抢端口。
 
@@ -260,6 +260,7 @@ python ingest_dir.py <SRC> --pdf2md <pdf2md 目录>
 ### 已知边界
 
 - 转换质量完全取决于 pdf2md 与 html2md：截图型 PDF 仍受 WinRT OCR「拿不到坐标、只能启发式合段」的限制；网页分支 A/B 的结构缺陷仍要按 html-md-toolkit 的 SOP 人工复核，脚本不做这层。
+- html2md 不把 `<code class="language-python">` 映射成围栏语言（实测落成 ```` ```text ````），代码块语言仍按 SOP 人工标；远程图片也不在 ingest 范围，用 `md_pull_images.py` 补拉。
 - 台账跳过只看「源文件 sha256 + 工具源码指纹 + 产物存在」，不校验产物是否被手工改过；改过就 `--force`。
 - 转换产物会和源文件并排存在：同目录的 `a.md` 若与 `a.pdf` / `a.html` 同名，会视为转换产物不再单独登记；要保留那份 md，请改名或换目录。
 - 工具指纹取工具目录下所有 `.py` 的 sha256，改一行注释也会让台账失效；PDF 侧重跑时 pdf2md 会跳过已有 md，成本主要是扫描而不是重新 OCR。
