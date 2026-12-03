@@ -66,11 +66,14 @@ class Item:
     rel: str
     target: Path
     _sha: Optional[str] = None
+    _sha_done: bool = False
 
     @property
-    def sha256(self) -> str:
-        if self._sha is None:
+    def sha256(self) -> Optional[str]:
+        # None = 读不出来：不能和另一个失败文件互相「去重」，也不能命中台账
+        if not self._sha_done:
             self._sha = sha256_file(self.path)
+            self._sha_done = True
         return self._sha
 
 
@@ -100,7 +103,7 @@ def _relax_output_encoding() -> None:
             pass
 
 
-def sha256_file(path: Path) -> str:
+def sha256_file(path: Path) -> Optional[str]:
     digest = hashlib.sha256()
     try:
         with path.open("rb") as fh:
@@ -110,7 +113,7 @@ def sha256_file(path: Path) -> str:
                     break
                 digest.update(chunk)
     except OSError:
-        return ""
+        return None
     return digest.hexdigest()
 
 
@@ -143,13 +146,17 @@ def _decode(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def run_cmd(cmd: list, cwd: Optional[Path] = None) -> tuple:
-    """返回 (returncode, stdout, stderr)；起不来时 returncode=None。"""
+def run_cmd(cmd: list, cwd: Optional[Path] = None,
+            timeout: Optional[float] = None) -> tuple:
+    """返回 (returncode, stdout, stderr)；起不来时 returncode=None；超时杀掉子进程记 124。"""
     try:
         proc = subprocess.run(cmd, cwd=str(cwd) if cwd else None,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=timeout)
     except OSError as exc:
         return None, "", str(exc)
+    except subprocess.TimeoutExpired:
+        return 124, "", "转换器超时（%d 秒），进程已终止" % int(timeout)
     return proc.returncode, _decode(proc.stdout), _decode(proc.stderr)
 
 
@@ -234,9 +241,15 @@ def python_ok(exe: str) -> bool:
 
 
 def find_collisions(items: list) -> list:
-    """同一目录里 a.pdf 与 a.html 会撞同一个 a.md；Windows 下大小写也算撞。"""
+    """同一目录里 a.pdf 与 a.html 会撞同一个 a.md；Windows 下大小写也算撞。
+
+    只有会真正产出文件的 pdf/html 条目参与判定：md 条目只登记不写盘，
+    a.md 与 a.markdown 并存不构成任何覆盖，不该把整批拦死。
+    """
     groups = {}
     for item in items:
+        if item.kind == "md":
+            continue
         key = os.path.normcase(str(item.target.resolve()))
         groups.setdefault(key, []).append(item)
     return [group for group in groups.values() if len(group) > 1]
@@ -308,7 +321,7 @@ def can_reuse(record: dict, item: Item, stamp: str) -> Optional[str]:
     """台账命中返回状态（ok / gate-fail），否则 None 表示要重跑。"""
     if not record or record.get("tool") != stamp:
         return None
-    if record.get("sha256") != item.sha256:
+    if item.sha256 is None or record.get("sha256") != item.sha256:
         return None
     status = record.get("status")
     if status == "ok" and item.target.exists():
@@ -351,13 +364,21 @@ def convert_pdf_batch(pending: list, ctx: dict) -> list:
     if ctx["force"]:
         cmd.append("--force")
     started = time.time()
-    rc, out, err = run_cmd(cmd, ctx["pdf_entry"].parent)
+    timeout = ctx["convert_timeout"]
+    # 整批一次的调用没法按单件计超时，给每件一个预算，整体取 len(pending) 倍
+    batch_timeout = timeout * max(1, len(pending)) if timeout > 0 else None
+    rc, out, err = run_cmd(cmd, ctx["pdf_entry"].parent, timeout=batch_timeout)
     rows = parse_jsonl_since(log_path, before)
     by_pdf = {}
     for row in rows:
         pdf = row.get("pdf")
         if pdf:
-            by_pdf[os.path.normcase(os.path.abspath(pdf))] = row
+            path = Path(pdf)
+            if not path.is_absolute():
+                # 相对路径按源目录解析：子进程的 cwd 是转换器的目录，
+                # 用 abspath 会按本进程的 cwd 解错，导致整批误报「未产出」
+                path = ctx["src"] / path
+            by_pdf[os.path.normcase(str(path))] = row
 
     results = []
     for item in pending:
@@ -398,7 +419,9 @@ def convert_html_one(item: Item, ctx: dict) -> Result:
     if ctx["force"] or target.exists():
         cmd.append("--overwrite")
     started = time.time()
-    rc, out, err = run_cmd(cmd, ctx["html_entry"].parent)
+    timeout = ctx["convert_timeout"]
+    rc, out, err = run_cmd(cmd, ctx["html_entry"].parent,
+                           timeout=timeout if timeout > 0 else None)
     sec = time.time() - started
 
     if rc is None:
@@ -424,13 +447,15 @@ def build_plan(src: Path, results: list, stamp_pdf: str, stamp_html: str) -> dic
     for result in results:
         item = result.item
         if result.status in {"ok", "skipped"}:
-            first = seen.get(item.sha256)
-            if first is not None:
-                skip.append({"path": item.rel,
-                             "reason": "与 %s 内容相同（sha256 前 12 位 %s）"
-                                       % (first.rel, item.sha256[:12])})
-                continue
-            seen[item.sha256] = item
+            sha = item.sha256
+            if sha is not None:
+                first = seen.get(sha)
+                if first is not None:
+                    skip.append({"path": item.rel,
+                                 "reason": "与 %s 内容相同（sha256 前 12 位 %s）"
+                                           % (first.rel, sha[:12])})
+                    continue
+                seen[sha] = item
             items.append({"path": item.rel, "kind": "clipping",
                           "topic": PENDING_TOPIC, "title": item.path.stem})
             continue
@@ -467,6 +492,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="跑 html2md 的解释器；默认当前解释器")
     parser.add_argument("--backend", choices=("auto", "builtin", "structured", "paddle"),
                         default="auto", help="pdf2md 的抽取后端，默认 auto")
+    parser.add_argument("--convert-timeout", type=float, default=300.0,
+                        help="单次 html 转换的最长秒数，超时杀掉进程记失败；PDF 整批"
+                             "按 待转件数×该值 放宽；0 表示不限。默认 300")
     parser.add_argument("--check", action="store_true",
                         help="只读预检：格式分布、工具可用性、同名冲突、待人工件，零写盘")
     parser.add_argument("--force", action="store_true",
@@ -509,6 +537,9 @@ def main(argv: Optional[list] = None) -> int:
     _relax_output_encoding()
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.convert_timeout < 0:
+        parser.error("--convert-timeout 必须大于等于 0（0 表示不限）")
 
     src: Path = args.src
     if not src.exists() or not src.is_dir():
@@ -571,6 +602,7 @@ def main(argv: Optional[list] = None) -> int:
     ctx = {"src": src, "pdf_entry": pdf_entry, "html_entry": html_entry,
            "pdf_python": pdf_python, "html_python": html_python,
            "backend": args.backend, "force": args.force,
+           "convert_timeout": args.convert_timeout,
            "pdf_log": src / ".ingest" / "pdf2md.jsonl"}
 
     if pdf_entry:
@@ -608,10 +640,23 @@ def main(argv: Optional[list] = None) -> int:
                                    ("（%s）" % result.reason) if result.reason else ""))
 
     failed = [r for r in results if r.status in {"failed", "gate-fail", "manual"}]
-    append_ledger(ledger, [
-        ledger_row(r.item, r, stamp_pdf if r.item.kind == "pdf" else stamp_html)
-        for r in results if r.status != "manual"
-    ])
+    rows = []
+    for result in results:
+        if result.status == "manual":
+            continue
+        stamp = stamp_pdf if result.item.kind == "pdf" else stamp_html
+        record = records.get(result.item.rel)
+        # 台账命中的复用行不写回：写了等于把 ok 改记成 skipped，
+        # 下一轮 can_reuse 看不到 ok 就会重跑，台账自己把自己作废
+        if result.item.rel in reuse:
+            continue
+        # 状态/工具/内容都没变 = 稳态（如 md 登记），不再逐次追加
+        if (record is not None and record.get("status") == result.status
+                and record.get("tool") == stamp
+                and record.get("sha256") == result.item.sha256):
+            continue
+        rows.append(ledger_row(result.item, result, stamp))
+    append_ledger(ledger, rows)
 
     plan = build_plan(src, results, stamp_pdf, stamp_html)
     plan_path = args.plan_out or (src / "plan.draft.json")

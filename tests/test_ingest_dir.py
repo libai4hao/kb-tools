@@ -9,15 +9,18 @@ import ast
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "ingest_dir.py"
+README = SCRIPT.parent / "README.md"
 sys.path.insert(0, str(SCRIPT.parent))
 import ingest_dir  # noqa: E402
 
@@ -35,6 +38,11 @@ if counter:
     open(counter, "a", encoding="utf-8").write("pdf\n")
 gate = os.environ.get("STUB_GATE", "pass")
 fail_name = os.environ.get("STUB_FAIL_NAME", "")
+as_rel = os.environ.get("STUB_REL")
+def logged(path):
+    # 真实 pdf2md 记的是绝对路径；这里模拟「记相对路径」的变体，
+    # 编排器必须按源目录（而不是自己的 cwd）把它解析回来。
+    return os.path.relpath(path, a.root) if as_rel else path
 rows = []
 for dirpath, _, files in os.walk(a.root):
     for n in sorted(files):
@@ -45,11 +53,11 @@ for dirpath, _, files in os.walk(a.root):
         if os.path.exists(md) and not a.force and not a.strict:
             continue
         if fail_name and fail_name in n:
-            rows.append({"pdf": path, "ok": False, "err": "stub: 转换失败"})
+            rows.append({"pdf": logged(path), "ok": False, "err": "stub: 转换失败"})
             continue
         with open(md, "w", encoding="utf-8") as fh:
             fh.write("# " + n + "\n\n" + "正文内容，用于占位。" * 20 + "\n")
-        rows.append({"pdf": path, "ok": True, "md": md, "chars": 180,
+        rows.append({"pdf": logged(path), "ok": True, "md": md, "chars": 180,
                      "gate": {"state": gate, "reason": "stub 门禁", "chars": 180}})
 if a.log:
     os.makedirs(os.path.dirname(os.path.abspath(a.log)), exist_ok=True)
@@ -60,7 +68,7 @@ sys.exit(0)
 '''
 
 HTML_STUB = r'''
-import argparse, os, sys
+import argparse, os, sys, time
 p = argparse.ArgumentParser()
 p.add_argument("path")
 p.add_argument("--verify", action="store_true")
@@ -70,6 +78,9 @@ a = p.parse_args()
 counter = os.environ.get("STUB_COUNTER")
 if counter:
     open(counter, "a", encoding="utf-8").write("html\n")
+sleep = os.environ.get("STUB_SLEEP")
+if sleep:
+    time.sleep(float(sleep))
 text = open(a.path, encoding="utf-8", errors="replace").read()
 if "BROKEN" in text:
     print("stub: 解析失败", file=sys.stderr)
@@ -109,6 +120,8 @@ class IngestDirTest(unittest.TestCase):
         os.environ.pop("STUB_COUNTER", None)
         os.environ.pop("STUB_GATE", None)
         os.environ.pop("STUB_FAIL_NAME", None)
+        os.environ.pop("STUB_SLEEP", None)
+        os.environ.pop("STUB_REL", None)
         self.tmp.cleanup()
 
     # --- 辅助 ---
@@ -269,6 +282,17 @@ class IngestDirTest(unittest.TestCase):
         self.assertTrue((self.src / "plan.draft.new.json").exists())
         self.assertIn("Java", draft.read_text(encoding="utf-8"))
 
+    def test_ledger_steady_state_does_not_grow(self) -> None:
+        # 稳态（状态/工具/内容都没变）不再逐件追加，台账不随运行次数线性膨胀
+        self.write("a.pdf", "x")
+        self.write("note.md", "# 标题\n\n" + "已有正文。" * 30)
+        ledger = self.src / ".ingest" / "ingest.jsonl"
+        self.run_main()
+        self.run_main()
+        lines = len(ledger.read_text(encoding="utf-8").splitlines())
+        self.run_main()
+        self.assertEqual(len(ledger.read_text(encoding="utf-8").splitlines()), lines)
+
     # --- 失败语义 ---
 
     def test_gate_fail_is_failure_and_persists(self) -> None:
@@ -301,6 +325,45 @@ class IngestDirTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual([item["path"] for item in self.plan()["items"]], ["ok.pdf"])
 
+    def test_pdf_log_relative_paths_match(self) -> None:
+        # 转换器日志若记相对路径，必须按源目录解析，而不是编排进程的 cwd
+        os.environ["STUB_REL"] = "1"
+        self.write("sub/a.pdf", "x")
+        code, out, err = self.run_main()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([item["path"] for item in self.plan()["items"]], ["sub/a.pdf"])
+
+    def test_html_timeout_recorded_as_failure_not_hang(self) -> None:
+        os.environ["STUB_SLEEP"] = "5"
+        self.write("slow.html", "<p>正文</p>")
+        started = time.monotonic()
+        code, out, err = self.run_main("--convert-timeout", "1")
+        self.assertLess(time.monotonic() - started, 4.5, "超时后应立刻返回，不再等满 5 秒")
+        self.assertEqual(code, 1)
+        plan = self.plan()
+        self.assertEqual(plan["attention"][0]["path"], "slow.html")
+        self.assertIn("超时", plan["attention"][0]["reason"])
+
+    # --- sha256 缺失 ---
+
+    def test_unreadable_source_not_deduped(self) -> None:
+        results = []
+        for name in ("one.md", "two.md"):
+            item = ingest_dir.Item("md", self.src / name, name, self.src / name)
+            item._sha = None  # 读取失败：不参与「内容相同」去重
+            item._sha_done = True
+            results.append(ingest_dir.Result(item, "skipped", "已是 Markdown"))
+        plan = ingest_dir.build_plan(self.src, results, "", "")
+        self.assertEqual([item["path"] for item in plan["items"]], ["one.md", "two.md"])
+        self.assertEqual(plan["skip"], [])
+
+    def test_missing_sha_does_not_reuse_ledger(self) -> None:
+        item = ingest_dir.Item("pdf", self.src / "a.pdf", "a.pdf", self.src / "a.md")
+        item._sha = None
+        item._sha_done = True
+        record = {"tool": "stamp", "sha256": None, "status": "ok"}
+        self.assertIsNone(ingest_dir.can_reuse(record, item, "stamp"))
+
     # --- 参数与路径 ---
 
     def test_missing_tool_argument_exits_2(self) -> None:
@@ -315,6 +378,21 @@ class IngestDirTest(unittest.TestCase):
         code, _, err = self.run_main()
         self.assertEqual(code, 2)
         self.assertIn("同名产物冲突", err)
+
+    def test_md_pair_sharing_target_is_not_a_collision(self) -> None:
+        # a.md 与 a.markdown 都只登记、不产出，撞同一个名字不构成覆盖
+        self.write("a.md", "# 一\n\n" + "正文内容。" * 30)
+        self.write("a.markdown", "# 二\n\n" + "正文内容。" * 30)
+        code, out, err = self.run_main()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(sorted(item["path"] for item in self.plan()["items"]),
+                         ["a.markdown", "a.md"])
+
+    def test_negative_convert_timeout_exits_2(self) -> None:
+        self.write("a.pdf", "x")
+        with self.assertRaises(SystemExit) as ctx:
+            self.run_main("--convert-timeout", "-1")
+        self.assertEqual(ctx.exception.code, 2)
 
     def test_empty_dir_exits_2(self) -> None:
         code, _, err = self.run_main()
@@ -343,6 +421,45 @@ class IngestDirTest(unittest.TestCase):
         self.assertTrue((self.src / "plan.draft.json").exists())
         self.assertTrue((self.src / "a.md").exists())
         self.assertTrue((self.src / "b.md").exists())
+
+
+class IngestDocsConsistencyTest(unittest.TestCase):
+    """README 的 ingest 一节必须覆盖 CLI 全部长选项（对齐 md_pull 侧的守卫）。
+
+    不做反向「幽灵参数」检查：这一节会合法提到 pdf2md / html2md 自己的参数
+    （如 --strict、--verify、--check-images），它们不属于 ingest_dir 的 parser。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.parser = ingest_dir.build_parser()
+        readme = README.read_text(encoding="utf-8")
+        start = readme.index("## ingest_dir.py")
+        end = readme.find("\n## ", start + 3)
+        cls.section = readme[start:end if end != -1 else len(readme)]
+
+    def test_every_long_option_is_documented(self):
+        options = {
+            option
+            for action in self.parser._actions
+            for option in action.option_strings
+            if option.startswith("--")
+        }
+        options.discard("--help")
+        documented = set(re.findall(r"--[a-z][a-z0-9-]*", self.section))
+        self.assertEqual(sorted(options - documented), [], "README 缺少这些参数")
+
+    def test_documented_defaults_match_parser(self):
+        rows = [
+            line for line in self.section.splitlines()
+            if line.startswith("| `") and "--" in line
+        ]
+        for dest, phrase in (("convert_timeout", "默认 `300`"),):
+            action = next(a for a in self.parser._actions if a.dest == dest)
+            flag = action.option_strings[-1]
+            row = next((line for line in rows if flag in line), None)
+            self.assertIsNotNone(row, f"README 参数表里没有 {flag}")
+            self.assertIn(phrase, row, f"{flag} 的默认值说明没跟上实现")
 
 
 if __name__ == "__main__":

@@ -76,7 +76,7 @@ python md_pull_images.py ./笔记库 --rewrite --prune-manifest 90
 | `--per-host-jobs` | 同桶并发上限，默认 `3` |
 | `--per-host-interval` | 同桶相邻请求最小间隔秒，默认 `0.4` |
 | `--no-throttle` | 关闭限流（小批量、自建图床时用） |
-| `--dry-run` | 只列出待下载图片，标注「将下载 / 已存在」各多少张，并提示是否将启用限流 |
+| `--dry-run` | 只列出待下载图片，标注「将下载 / 已存在」各多少张，并提示是否将启用限流；与 `--rewrite-only` 同用时改为按 manifest 报「可回写 / 未登记」，同样零联网零写盘 |
 | `--rewrite-only` | 只按 manifest 里已有的登记回写本地链接，不联网；用于跨盘、只读等回写失败后的补救 |
 | `--prune-manifest DAYS` | 顺带清理 manifest：移除文件已缺失、或超过 `DAYS` 天没被命中的记录；`0` 表示只清理文件已缺失的记录。只删记录，不删图片文件 |
 | `-q, --quiet` | 只输出汇总 |
@@ -182,7 +182,8 @@ python md_pull_images.py 排序算法.md --rewrite \
 - `--prune-manifest` 只删 manifest 记录、不删图片文件；旧版 manifest 没有命中时间，只按「文件已缺失」清理，不会被 `DAYS` 规则误删；
 - 每次运行都会把命中（下载成功或确认已存在）的 URL 的最近时间写回 manifest，所以正常使用下 manifest 会随运行更新，`version` 为 `2`；旧版读取方只看 `files` 字段，仍可兼容；
 - 体积超限、Content-Type 非图片、格式与 MIME 不符这类失败不会重试；HTTP 4xx（408/429 除外）也不会重试，429/5xx/超时仍按 `--retries` 重试；
-- 重试请求同样占用限流位并计入统计，所以「次请求」可能大于图片张数。
+- 重试请求同样占用限流位并计入统计，所以「次请求」可能大于图片张数；
+- 图片文件名会挡掉 Windows 设备保留名（`nul`、`con1`、`CLOCK$` 等加 `_` 前缀），避免在 Windows 上白下一次再落盘失败。
 
 ---
 
@@ -240,6 +241,7 @@ python ingest_dir.py <SRC> --pdf2md <pdf2md 目录>
 | `--pdf-python` | 跑 pdf2md 的解释器；默认当前解释器。pdf2md 需要 3.11 时用 `py -0p` 查到路径再传 |
 | `--html-python` | 跑 html2md 的解释器；默认当前解释器 |
 | `--backend` | pdf2md 的抽取后端：`auto`（默认）/ `builtin` / `structured` / `paddle` |
+| `--convert-timeout` | 单次 html2md 调用的最长秒数，超时杀掉进程记该件失败；PDF 整批按 待转件数×该值 放宽；`0` 表示不限。默认 `300` |
 | `--check` | 只读预检，不写任何文件 |
 | `--force` | 忽略台账与已有产物，全部重转；也会覆盖已存在的 `plan.draft.json` |
 | `--log` | 台账路径，默认 `<SRC>/.ingest/ingest.jsonl` |
@@ -253,7 +255,8 @@ python ingest_dir.py <SRC> --pdf2md <pdf2md 目录>
 - PDF 门禁不是 `pass`：记 `gate-fail`，不进 plan；台账保留原判，二次运行不重跑（等价 `--strict` 的判定，但不会把整批重转一遍）。
 - HTML 返回非 0、没生成 md、正文不足 100 个可见字符：记 `failed`，其余文件继续处理。
 - HTML 里搜到 `picture_page_info_list`：记 `manual`，图片型图文要无头浏览器加逐张读图，脚本不自动做。
-- 同一目录的 `a.pdf` 与 `a.html` 会撞同一个 `a.md`：预检直接退出 2，不猜谁优先。
+- 单次 HTML 转换超过 `--convert-timeout`：杀掉转换器进程，该件记 `failed`，其余继续——挂死的无头浏览器不会拖死整批。
+- 会真正产出文件的条目撞同一个 `a.md`（如 `a.pdf` + `a.html`）：预检直接退出 2，不猜谁优先；`a.md` 与 `a.markdown` 这类只登记不产出的 md 条目之间不构成冲突，不再误拦。
 - 内容完全相同的多个源（sha256 一致）：只留第一份进 `items`，其余进 `skip` 并注明与谁重复。
 - 退出码：`0` 全部就绪；`1` 有失败、门禁不过或需人工；`2` 参数、路径或同名冲突问题。
 
@@ -261,7 +264,8 @@ python ingest_dir.py <SRC> --pdf2md <pdf2md 目录>
 
 - 转换质量完全取决于 pdf2md 与 html2md：截图型 PDF 仍受 WinRT OCR「拿不到坐标、只能启发式合段」的限制；网页分支 A/B 的结构缺陷仍要按 html-md-toolkit 的 SOP 人工复核，脚本不做这层。
 - html2md 不把 `<code class="language-python">` 映射成围栏语言（实测落成 ```` ```text ````），代码块语言仍按 SOP 人工标；远程图片也不在 ingest 范围，用 `md_pull_images.py` 补拉。
-- 台账跳过只看「源文件 sha256 + 工具源码指纹 + 产物存在」，不校验产物是否被手工改过；改过就 `--force`。
+- 台账跳过只看「源文件 sha256 + 工具源码指纹 + 产物存在」，不校验产物是否被手工改过；改过就 `--force`。源文件读不出 sha256 时该件不参与去重与台账复用，按独立件处理，避免多个失败读互相误判「内容相同」。
+- 台账只在状态、工具指纹或内容变化时追加行：稳态重复运行不再逐件写入，文件不随运行次数线性膨胀；台账命中的复用不覆写原始 `ok` 记录，多次运行仍能命中跳过。
 - 转换产物会和源文件并排存在：同目录的 `a.md` 若与 `a.pdf` / `a.html` 同名，会视为转换产物不再单独登记；要保留那份 md，请改名或换目录。
 - 工具指纹取工具目录下所有 `.py` 的 sha256，改一行注释也会让台账失效；PDF 侧重跑时 pdf2md 会跳过已有 md，成本主要是扫描而不是重新 OCR。
 - HTML 侧是逐个进程调用，几百篇会慢；这是为了不把无头浏览器/OCR 之类的状态塞进一个长驻进程。
@@ -295,12 +299,12 @@ python -m unittest discover -s tests -v
 可选地做一次静态检查（配置在 `pyproject.toml`，仅 `ruff check`，不格式化、不参与 CI）：
 
 ```bash
-ruff check md_pull_images.py tests/test_md_pull_images.py
+ruff check md_pull_images.py ingest_dir.py tests
 ```
 
-测试覆盖下载与回写、引用式重复引用、代码块与 HTML 属性解析、同名文件冲突与 manifest 幂等、manifest 命中时间与清理规则、`--rewrite-only` 不联网回写、二次运行复用本地图片与缺图补下、回写前的并发修改检测、公共后缀文件追加与非法条目拦截、数值参数边界、图片体积/内容校验、私网与重定向拦截、`Retry-After` 日期解析、URL/站点分桶规范化，以及同源限流和跨源并行；另有一组用例校验 README 参数表与 CLI 参数、默认值保持同步，改参数时文档会跟着报错。离线测试的本地 HTTP 服务显式使用 `--allow-private-addresses`。
+测试覆盖下载与回写、引用式重复引用、代码块与 HTML 属性解析、同名文件冲突与 manifest 幂等、manifest 命中时间与清理规则、`--rewrite-only` 不联网回写、`--rewrite-only` 与 `--dry-run` 同用时的「可回写 / 未登记」报告、二次运行复用本地图片与缺图补下、回写前的并发修改检测、公共后缀文件追加与非法条目拦截、数值参数边界、图片体积/内容校验、私网与重定向拦截、`Retry-After` 日期解析、URL/站点分桶规范化、Windows 设备保留名绕开，以及同源限流和跨源并行；另有一组用例校验 README 参数表与 CLI 参数、默认值保持同步，改参数时文档会跟着报错。离线测试的本地 HTTP 服务显式使用 `--allow-private-addresses`。
 
-`ingest_dir.py` 的测试不依赖真实转换器：在临时目录里生成桩 `batch_convert.py` 与 `html_to_md.py`，覆盖格式分派、目录跳过、预检零写盘、PDF 整批只调一次、HTML 图片型转人工、台账二次运行跳过、`--force` 重转与工具指纹失效、门禁不过的持久化、单件失败不中断、同名冲突与缺工具退出码、计划草稿不覆盖人工修改，以及一次子进程端到端。
+`ingest_dir.py` 的测试不依赖真实转换器：在临时目录里生成桩 `batch_convert.py` 与 `html_to_md.py`，覆盖格式分派、目录跳过、预检零写盘、PDF 整批只调一次、PDF 日志相对路径按源目录解析、HTML 图片型转人工、HTML 转换超时杀进程、台账二次运行跳过与稳态不膨胀、`--force` 重转与工具指纹失效、门禁不过的持久化、单件失败不中断、同名冲突（仅产出条目）与缺工具退出码、sha256 读取失败不去重不复用、计划草稿不覆盖人工修改，以及一次子进程端到端。
 
 CI（`.github/workflows/ci.yml`）在 Ubuntu（3.8 固定跑 ubuntu-22.04，新版 runner 已不再提供 3.8）与 Windows 上跑 Python 3.8、3.11、3.13 三档矩阵，覆盖 README 声明的 3.8+ 最低版本；本地只装了 3.13/3.11 也能靠单测里的 `ast.parse(feature_version=(3, 8))` 兜住语法层面的回退。
 
