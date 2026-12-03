@@ -554,8 +554,14 @@ class _HostSlot:
 # ---------------------------------------------------------------- 下载与命名
 
 
+# Windows 设备保留名：这些 stem 落盘会写到设备或失败，必须加前缀绕开
+_WIN_RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|CLOCK\$|COM\d|LPT\d)$", re.IGNORECASE)
+
+
 def _sanitize(name: str) -> str:
     name = re.sub(r"[\\/:*?\"<>|\x00-\x1f]", "_", name).strip(" .")
+    if _WIN_RESERVED.match(name):
+        name = "_" + name
     return name or "image"
 
 
@@ -1490,15 +1496,28 @@ def main(argv: list[str] | None = None) -> int:
         for md in files:
             assets_dir = _assets_dir_for(md, args, is_single)
             recorded = _load_manifest(assets_dir).files
-            pending = [url for url in per_file[md]
+            urls = per_file[md]
+            if args.rewrite_only:
+                # rewrite-only 不联网，dry-run 该报的是「能不能回写」，不是下载清单
+                ready = [url for url in urls
+                         if recorded.get(url) and (assets_dir / recorded[url]).is_file()]
+                ready_set = set(ready)
+                print(f"{md}: {len(urls)} 张远程图片"
+                      f"（可回写 {len(ready)}，未登记 {len(urls) - len(ready)}）")
+                for url in urls:
+                    if url not in ready_set:
+                        print(f"  - {url}")
+                continue
+            pending = [url for url in urls
                        if _already_local(url, recorded, assets_dir, args.overwrite) is None]
-            kept = len(per_file[md]) - len(pending)
-            print(f"{md}: {len(per_file[md])} 张远程图片"
+            kept = len(urls) - len(pending)
+            print(f"{md}: {len(urls)} 张远程图片"
                   f"（将下载 {len(pending)}，已存在 {kept}）")
             for url in pending:
                 print(f"  - {url}")
-        print(f"\n共 {len(files)} 个文件 / {len(all_urls)} 张唯一远程图片（dry-run，未下载）")
-        if throttle_needed:
+        mode_tag = "dry-run，未联网回写" if args.rewrite_only else "dry-run，未下载"
+        print(f"\n共 {len(files)} 个文件 / {len(all_urls)} 张唯一远程图片（{mode_tag}）")
+        if throttle_needed and not args.rewrite_only:
             scope_text = "同源" if args.throttle_scope == "origin" else "同站"
             print(f"预计启用{scope_text}限流：每桶并发 ≤ {args.per_host_jobs}，"
                   f"同桶间隔 ≥ {args.per_host_interval}s")

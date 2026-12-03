@@ -941,6 +941,30 @@ class ManifestMaintenanceTest(unittest.TestCase):
             self.assertIn("manifest 未登记该 URL 或本地文件缺失", proc.stdout)
             self.assertEqual(md.read_text(encoding="utf-8"), original)
 
+    def test_dry_run_with_rewrite_only_lists_rewrite_plan(self):
+        # dry-run 遇上 --rewrite-only：报「可回写 / 未登记」，不是「将下载」
+        with tempfile.TemporaryDirectory() as work, _single_image_server() as base:
+            md = Path(work) / "semi.md"
+            md.write_text(
+                f"![a]({base}/pic/a.png)\n![b]({base}/pic/never.png)\n",
+                encoding="utf-8",
+            )
+            assets = Path(work) / "semi.assets"
+            assets.mkdir()
+            (assets / "a.png").write_bytes(PNG_1PX)
+            _seed_manifest(assets, {f"{base}/pic/a.png": "a.png"}, {})
+            proc = self._run(str(md), "--rewrite-only", "--dry-run")
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn("可回写 1", proc.stdout)
+            self.assertIn("未登记 1", proc.stdout)
+            self.assertNotIn("将下载", proc.stdout)
+            self.assertNotIn("启用同源限流", proc.stdout)
+            self.assertIn(f"{base}/pic/never.png", proc.stdout)
+            self.assertEqual(
+                md.read_text(encoding="utf-8"),
+                f"![a]({base}/pic/a.png)\n![b]({base}/pic/never.png)\n",
+            )
+
 
 class IncrementalRunTest(unittest.TestCase):
     """二次运行复用本地图片，以及回写前的并发修改检测。"""
@@ -1194,6 +1218,13 @@ class StreamingAndSyntaxTest(unittest.TestCase):
             self.assertIsNone(res.data, "落盘后不应继续持有图片字节")
             self.assertIsNotNone(res.path)
             self.assertEqual(res.path.read_bytes(), PNG_1PX)
+
+    def test_windows_reserved_device_names_are_escaped(self):
+        # nul/con1 之类的设备名落盘会失败或写到设备，必须加前缀绕开
+        for raw in ("nul", "CON", "com1", "LPT9", "CLOCK$"):
+            self.assertTrue(pull_images._sanitize(raw).startswith("_"), raw)
+        self.assertEqual(pull_images._sanitize("正常名字"), "正常名字")
+        self.assertEqual(pull_images._sanitize("normal.png"), "normal.png")
 
 
 README = SCRIPT.parent / "README.md"
