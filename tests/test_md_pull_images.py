@@ -1221,10 +1221,11 @@ class StreamingAndSyntaxTest(unittest.TestCase):
 
     def test_windows_reserved_device_names_are_escaped(self):
         # nul/con1 之类的设备名落盘会失败或写到设备，必须加前缀绕开
-        for raw in ("nul", "CON", "com1", "LPT9", "CLOCK$"):
+        for raw in ("nul", "CON", "com1", "LPT9", "CLOCK$", "nul.tar", "CON.txt"):
             self.assertTrue(pull_images._sanitize(raw).startswith("_"), raw)
         self.assertEqual(pull_images._sanitize("正常名字"), "正常名字")
         self.assertEqual(pull_images._sanitize("normal.png"), "normal.png")
+        self.assertEqual(pull_images._sanitize("normal.tar.png"), "normal.tar.png")
 
 
 README = SCRIPT.parent / "README.md"

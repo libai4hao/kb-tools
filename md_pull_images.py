@@ -560,7 +560,8 @@ _WIN_RESERVED = re.compile(r"^(?:CON|PRN|AUX|NUL|CLOCK\$|COM\d|LPT\d)$", re.IGNO
 
 def _sanitize(name: str) -> str:
     name = re.sub(r"[\\/:*?\"<>|\x00-\x1f]", "_", name).strip(" .")
-    if _WIN_RESERVED.match(name):
+    # Windows 的保留名只看第一个点之前：nul.tar.png 仍然会落到 NUL 设备
+    if _WIN_RESERVED.match(name.split(".", 1)[0]):
         name = "_" + name
     return name or "image"
 

@@ -183,7 +183,7 @@ python md_pull_images.py 排序算法.md --rewrite \
 - 每次运行都会把命中（下载成功或确认已存在）的 URL 的最近时间写回 manifest，所以正常使用下 manifest 会随运行更新，`version` 为 `2`；旧版读取方只看 `files` 字段，仍可兼容；
 - 体积超限、Content-Type 非图片、格式与 MIME 不符这类失败不会重试；HTTP 4xx（408/429 除外）也不会重试，429/5xx/超时仍按 `--retries` 重试；
 - 重试请求同样占用限流位并计入统计，所以「次请求」可能大于图片张数；
-- 图片文件名会挡掉 Windows 设备保留名（`nul`、`con1`、`CLOCK$` 等加 `_` 前缀），避免在 Windows 上白下一次再落盘失败。
+- 图片文件名会挡掉 Windows 设备保留名（`nul`、`con1`、`CLOCK$`，以及 `nul.tar` 这类带点写法按第一个点前的名字判定，均加 `_` 前缀），避免在 Windows 上白下一次再落盘失败。
 
 ---
 
