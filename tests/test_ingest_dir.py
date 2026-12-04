@@ -182,6 +182,16 @@ class IngestDirTest(unittest.TestCase):
         items = ingest_dir.discover(self.src, recursive=False)
         self.assertEqual([item.rel for item in items], ["a.pdf"])
 
+    def test_include_dir_reincludes_assets(self) -> None:
+        # assets 默认跳过；显式 --include-dir 后要能纳入
+        self.write("assets/a.pdf", "x")
+        code, _, err = self.run_main()
+        self.assertEqual(code, 2)
+        self.assertIn("没找到", err)
+        code, out, err = self.run_main("--include-dir", "assets")
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue((self.src / "assets" / "a.md").exists())
+
     # --- 预检 ---
 
     def test_check_writes_nothing(self) -> None:
@@ -198,7 +208,8 @@ class IngestDirTest(unittest.TestCase):
     def test_check_reports_picture_page(self) -> None:
         self.write("p.html", '<script>var picture_page_info_list = [];</script>')
         code, out, _ = self.run_main("--check")
-        self.assertEqual(code, 0)
+        # 有待人工件时预检按 README 的退出码约定返回 1，不能报「全部就绪」
+        self.assertEqual(code, 1)
         self.assertIn("图片型待人工：1 件", out)
 
     # --- 转换 ---
@@ -259,6 +270,21 @@ class IngestDirTest(unittest.TestCase):
         self.assertEqual(self.calls(), ["pdf"])  # 没有再调转换器
         self.assertIn("跳过 1", out)
 
+    def test_adopted_existing_product_is_reusable(self) -> None:
+        # 接管已有 md 的目录：首轮收养为 ok，之后不再整批调转换器
+        self.write("a.pdf", "x")
+        (self.src / "a.md").write_text("# 已有\n\n" + "正文内容。" * 40, encoding="utf-8")
+        code, out, err = self.run_main()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.calls(), ["pdf"])
+        ledger = self.src / ".ingest" / "ingest.jsonl"
+        rows = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([row["status"] for row in rows if row["src"] == "a.pdf"], ["ok"])
+        code, out, _ = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls(), ["pdf"])
+        self.assertIn("跳过 1", out)
+
     def test_force_reconverts(self) -> None:
         self.write("a.pdf", "x")
         self.run_main()
@@ -272,6 +298,17 @@ class IngestDirTest(unittest.TestCase):
         self.run_main()
         self.assertEqual(self.calls(), ["pdf", "pdf"])
 
+    def test_tool_stamp_ignores_virtualenv(self) -> None:
+        # 工具目录里的 .venv / site-packages 不算工具源码，避免一次 pip install 就清空台账
+        self.write("a.pdf", "x")
+        self.run_main()
+        vendored = self.pdf_dir / ".venv" / "Lib" / "site-packages"
+        vendored.mkdir(parents=True)
+        (vendored / "dep.py").write_text("# dependency\n", encoding="utf-8")
+        code, _, _ = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls(), ["pdf"])
+
     def test_plan_draft_not_overwritten_without_force(self) -> None:
         self.write("a.pdf", "x")
         self.run_main()
@@ -281,6 +318,8 @@ class IngestDirTest(unittest.TestCase):
         self.run_main()
         self.assertTrue((self.src / "plan.draft.new.json").exists())
         self.assertIn("Java", draft.read_text(encoding="utf-8"))
+        self.run_main()
+        self.assertTrue((self.src / "plan.draft.new2.json").exists())
 
     def test_ledger_steady_state_does_not_grow(self) -> None:
         # 稳态（状态/工具/内容都没变）不再逐件追加，台账不随运行次数线性膨胀
@@ -316,6 +355,26 @@ class IngestDirTest(unittest.TestCase):
         plan = self.plan()
         self.assertEqual([item["path"] for item in plan["items"]], ["good.html"])
         self.assertEqual(plan["attention"][0]["path"], "bad.html")
+
+    def test_existing_md_without_ledger_is_not_overwritten(self) -> None:
+        # 同名 md 可能是手写笔记：没有台账记录就不覆盖，记 manual 等人工确认
+        note = self.src / "note.md"
+        original = "# 手写\n\n" + "原正文。" * 40
+        note.write_text(original, encoding="utf-8")
+        self.write("note.html", "<p>网页正文</p>")
+        code, out, _ = self.run_main("--check")
+        self.assertEqual(code, 1)
+        self.assertIn("同名 md 未经台账确认：1 件", out)
+        code, out, err = self.run_main()
+        self.assertEqual(code, 1, out + err)
+        self.assertEqual(note.read_text(encoding="utf-8"), original)
+        plan = self.plan()
+        self.assertEqual([row["path"] for row in plan["attention"]], ["note.html"])
+        self.assertEqual(plan["attention"][0]["status"], "manual")
+        self.assertIn("--force", plan["attention"][0]["reason"])
+        code, _, _ = self.run_main("--force")
+        self.assertEqual(code, 0)
+        self.assertIn("网页正文", note.read_text(encoding="utf-8"))
 
     def test_pdf_item_failure_recorded(self) -> None:
         os.environ["STUB_FAIL_NAME"] = "bad"

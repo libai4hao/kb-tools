@@ -242,11 +242,12 @@ python ingest_dir.py <SRC> --pdf2md <pdf2md 目录>
 | `--html-python` | 跑 html2md 的解释器；默认当前解释器 |
 | `--backend` | pdf2md 的抽取后端：`auto`（默认）/ `builtin` / `structured` / `paddle` |
 | `--convert-timeout` | 单次 html2md 调用的最长秒数，超时杀掉进程记该件失败；PDF 整批按 待转件数×该值 放宽；`0` 表示不限。默认 `300` |
-| `--check` | 只读预检，不写任何文件 |
+| `--check` | 只读预检，不写任何文件；有需人工、同名 md 未经台账确认或台账门禁不过时退出 1 |
 | `--force` | 忽略台账与已有产物，全部重转；也会覆盖已存在的 `plan.draft.json` |
 | `--log` | 台账路径，默认 `<SRC>/.ingest/ingest.jsonl` |
-| `--plan-out` | 计划草稿路径，默认 `<SRC>/plan.draft.json`；已存在且没加 `--force` 时改写 `plan.draft.new.json` |
+| `--plan-out` | 计划草稿路径，默认 `<SRC>/plan.draft.json`；已存在且没加 `--force` 时依次改写 `plan.draft.new.json` / `.new2.json`…，不覆盖已有草稿 |
 | `--no-recursive` | 只处理根目录这一层 |
+| `--include-dir NAME` | 把默认跳过的目录名（`assets`、`99-assets`、`07-附件`）重新纳入扫描，可重复 |
 | `-v, --verbose` | 逐件打印结果 |
 | `-q, --quiet` | 只打印汇总 |
 
@@ -258,7 +259,9 @@ python ingest_dir.py <SRC> --pdf2md <pdf2md 目录>
 - 单次 HTML 转换超过 `--convert-timeout`：杀掉转换器进程，该件记 `failed`，其余继续——挂死的无头浏览器不会拖死整批。
 - 会真正产出文件的条目撞同一个 `a.md`（如 `a.pdf` + `a.html`）：预检直接退出 2，不猜谁优先；`a.md` 与 `a.markdown` 这类只登记不产出的 md 条目之间不构成冲突，不再误拦。
 - 内容完全相同的多个源（sha256 一致）：只留第一份进 `items`，其余进 `skip` 并注明与谁重复。
-- 退出码：`0` 全部就绪；`1` 有失败、门禁不过或需人工；`2` 参数、路径或同名冲突问题。
+- 同名 md 已存在但台账里没有该条记录：不当成转换产物，记 `manual` 不覆盖，确认后加 `--force`。
+- PDF 已有同名 md 且正文过 100 字：直接收养为 `ok` 记入台账，避免接管存量目录时每次都整批重调 pdf2md。
+- 退出码：`0` 全部就绪；`1` 有失败、门禁不过或需人工；`2` 参数、路径或同名冲突问题。`--check` 按同一口径返回：存在需人工（含同名 md 未经台账确认）或台账门禁不过时为 1。
 
 ### 已知边界
 
@@ -266,7 +269,9 @@ python ingest_dir.py <SRC> --pdf2md <pdf2md 目录>
 - html2md 不把 `<code class="language-python">` 映射成围栏语言（实测落成 ```` ```text ````），代码块语言仍按 SOP 人工标；远程图片也不在 ingest 范围，用 `md_pull_images.py` 补拉。
 - 台账跳过只看「源文件 sha256 + 工具源码指纹 + 产物存在」，不校验产物是否被手工改过；改过就 `--force`。源文件读不出 sha256 时该件不参与去重与台账复用，按独立件处理，避免多个失败读互相误判「内容相同」。
 - 台账只在状态、工具指纹或内容变化时追加行：稳态重复运行不再逐件写入，文件不随运行次数线性膨胀；台账命中的复用不覆写原始 `ok` 记录，多次运行仍能命中跳过。
-- 转换产物会和源文件并排存在：同目录的 `a.md` 若与 `a.pdf` / `a.html` 同名，会视为转换产物不再单独登记；要保留那份 md，请改名或换目录。
+- 转换产物会和源文件并排存在：同目录的 `a.md` 若与 `a.pdf` / `a.html` 同名，会视为转换产物不再单独登记；HTML 侧在没有台账记录时不会覆盖它，而是记 `manual`；要保留那份 md，请改名或换目录。
+- 默认跳过 `assets` / `99-assets` / `07-附件` 以及 `.venv`、`node_modules` 等目录；预检会把实际命中的附件区列出来，需要时用 `--include-dir` 重新纳入。
+- 计划草稿不覆盖已有文件：`plan.draft.json` 存在时依次写 `.new.json` / `.new2.json`…，人工填的 topic 不会因为多跑一次而丢。
 - 工具指纹取工具目录下所有 `.py` 的 sha256，改一行注释也会让台账失效；PDF 侧重跑时 pdf2md 会跳过已有 md，成本主要是扫描而不是重新 OCR。
 - HTML 侧是逐个进程调用，几百篇会慢；这是为了不把无头浏览器/OCR 之类的状态塞进一个长驻进程。
 - 不做 frontmatter、webp、附件改名、去广告：这些分别在 `migrate.py`、现有 webp 流程和 `strip_ads.py` 里，重复实现只会两套规则打架。
@@ -304,7 +309,7 @@ ruff check md_pull_images.py ingest_dir.py tests
 
 测试覆盖下载与回写、引用式重复引用、代码块与 HTML 属性解析、同名文件冲突与 manifest 幂等、manifest 命中时间与清理规则、`--rewrite-only` 不联网回写、`--rewrite-only` 与 `--dry-run` 同用时的「可回写 / 未登记」报告、二次运行复用本地图片与缺图补下、回写前的并发修改检测、公共后缀文件追加与非法条目拦截、数值参数边界、图片体积/内容校验、私网与重定向拦截、`Retry-After` 日期解析、URL/站点分桶规范化、Windows 设备保留名绕开，以及同源限流和跨源并行；另有一组用例校验 README 参数表与 CLI 参数、默认值保持同步，改参数时文档会跟着报错。离线测试的本地 HTTP 服务显式使用 `--allow-private-addresses`。
 
-`ingest_dir.py` 的测试不依赖真实转换器：在临时目录里生成桩 `batch_convert.py` 与 `html_to_md.py`，覆盖格式分派、目录跳过、预检零写盘、PDF 整批只调一次、PDF 日志相对路径按源目录解析、HTML 图片型转人工、HTML 转换超时杀进程、台账二次运行跳过与稳态不膨胀、`--force` 重转与工具指纹失效、门禁不过的持久化、单件失败不中断、同名冲突（仅产出条目）与缺工具退出码、sha256 读取失败不去重不复用、计划草稿不覆盖人工修改，以及一次子进程端到端。
+`ingest_dir.py` 的测试不依赖真实转换器：在临时目录里生成桩 `batch_convert.py` 与 `html_to_md.py`，覆盖格式分派、目录跳过与 `--include-dir` 纳入、预检零写盘、PDF 整批只调一次、PDF 日志相对路径按源目录解析、接管已有产物后台账可复用、HTML 图片型转人工、HTML 转换超时杀进程、无台账同名 md 不覆盖、台账二次运行跳过与稳态不膨胀、`--force` 重转与工具指纹失效（`.venv` 不计入）、门禁不过的持久化、单件失败不中断、同名冲突（仅产出条目）与缺工具退出码、sha256 读取失败不去重不复用、计划草稿不覆盖人工修改，以及一次子进程端到端。
 
 CI（`.github/workflows/ci.yml`）在 Ubuntu（3.8 固定跑 ubuntu-22.04，新版 runner 已不再提供 3.8）与 Windows 上跑 Python 3.8、3.11、3.13 三档矩阵，覆盖 README 声明的 3.8+ 最低版本；本地只装了 3.13/3.11 也能靠单测里的 `ast.parse(feature_version=(3, 8))` 兜住语法层面的回退。
 

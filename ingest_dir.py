@@ -40,11 +40,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-# 语料目录里不该被当成源文件的目录：版本库、编辑器、依赖，以及知识库自身的附件区
+# 通用噪声目录：版本库、编辑器、依赖、缓存，默认不当语料
 SKIP_DIRS = {
     ".git", ".obsidian", ".trash", ".ingest", ".venv", "venv", "__pycache__",
-    "node_modules", "99-assets", "07-附件", "assets",
+    "node_modules", "site-packages",
 }
+# 知识库自身的附件区：默认跳过，避免把图片桶里的源文件当新语料；
+# 需要时用 --include-dir 重新纳入，预检也会把命中的目录列出来。
+VAULT_SKIP_DIRS = {"99-assets", "07-附件", "assets"}
+DEFAULT_SKIP_DIRS = SKIP_DIRS | VAULT_SKIP_DIRS
 
 KIND_BY_SUFFIX = {
     ".pdf": "pdf",
@@ -167,12 +171,13 @@ def _tail(text: str, lines: int = 3, limit: int = 200) -> str:
 
 # --- 发现与预检 ---
 
-def discover(src: Path, recursive: bool = True) -> list:
+def discover(src: Path, recursive: bool = True, skip=None) -> list:
+    skip = DEFAULT_SKIP_DIRS if skip is None else skip
     items = []
     for dirpath, dirnames, filenames in os.walk(src):
         dirnames[:] = sorted(
             name for name in dirnames
-            if name.lower() not in SKIP_DIRS and not name.startswith(".")
+            if name.lower() not in skip and not name.startswith(".")
         )
         if not recursive:
             dirnames[:] = []
@@ -193,6 +198,23 @@ def discover(src: Path, recursive: bool = True) -> list:
     return [item for item in items
             if not (item.kind == "md"
                     and os.path.normcase(str(item.path.resolve())) in produced)]
+
+
+def find_skipped_dirs(src: Path, skip) -> list:
+    """预检用：列出被默认规则挡掉的附件区目录（只报知识库附件类，不报 .git 这类噪声）。"""
+    hits = []
+    for dirpath, dirnames, _ in os.walk(src):
+        keep = []
+        for name in dirnames:
+            lowered = name.lower()
+            if lowered in skip:
+                if lowered in VAULT_SKIP_DIRS:
+                    hits.append((Path(dirpath) / name).relative_to(src).as_posix())
+                continue
+            if not name.startswith("."):
+                keep.append(name)
+        dirnames[:] = keep
+    return hits
 
 
 def find_entry(root: Path, name: str) -> Optional[Path]:
@@ -222,7 +244,8 @@ def tool_stamp(entry: Path) -> str:
     except OSError:
         return "unknown"
     for path in paths:
-        if {"tests", "test", "__pycache__", ".git"} & set(path.parts):
+        if {"tests", "test", "__pycache__", ".git",
+                ".venv", "venv", "site-packages"} & set(path.parts):
             continue
         if path.name.startswith("test_"):
             continue
@@ -369,6 +392,13 @@ def convert_pdf_batch(pending: list, ctx: dict) -> list:
     batch_timeout = timeout * max(1, len(pending)) if timeout > 0 else None
     rc, out, err = run_cmd(cmd, ctx["pdf_entry"].parent, timeout=batch_timeout)
     rows = parse_jsonl_since(log_path, before)
+    if rc is None:
+        # 子进程根本没起来：不能把「已有产物」当成成功收养，否则坏工具会被静默掩盖
+        return [Result(item, "failed", "无法启动 pdf2md：%s" % err,
+                       sec=time.time() - started) for item in pending]
+    if rc != 0 and not rows:
+        return [Result(item, "failed", _tail(err or out) or "pdf2md 退出码 %s" % rc,
+                       sec=time.time() - started) for item in pending]
     by_pdf = {}
     for row in rows:
         pdf = row.get("pdf")
@@ -384,9 +414,11 @@ def convert_pdf_batch(pending: list, ctx: dict) -> list:
     for item in pending:
         row = by_pdf.get(os.path.normcase(str(item.path)))
         if row is None:
-            if item.target.exists() and visible_chars(item.target) >= MIN_CHARS:
-                results.append(Result(item, "skipped", "已有产物（pdf2md 跳过）",
-                                      chars=visible_chars(item.target), sec=0.0))
+            chars = visible_chars(item.target) if item.target.exists() else 0
+            if chars >= MIN_CHARS:
+                # 已有产物且过长度门禁：收养为 ok，否则每次运行都要整批再调一遍 pdf2md
+                results.append(Result(item, "ok", "已有产物（未重转，按长度门禁收养）",
+                                      chars=chars, sec=time.time() - started))
             else:
                 results.append(Result(item, "failed",
                                       _tail(err or out) or "转换器未产出",
@@ -414,6 +446,10 @@ def convert_html_one(item: Item, ctx: dict) -> Result:
         return Result(item, "manual", "图片型图文消息：需走 wechat_picture_page.py + 逐张读图转录")
 
     target = item.target
+    if target.exists() and not ctx["force"] and item.rel not in ctx["known"]:
+        # 同名 md 可能是手写笔记：没有台账记录就不覆盖，避免把非产物当产物重写
+        return Result(item, "manual",
+                      "同名 md 已存在但台账无记录，未覆盖；确认是转换产物后加 --force")
     cmd = [ctx["html_python"], str(ctx["html_entry"]), str(item.path),
            "--verify", "--check-images"]
     if ctx["force"] or target.exists():
@@ -502,9 +538,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--log", type=Path, default=None,
                         help="台账路径；默认 <SRC>/.ingest/ingest.jsonl")
     parser.add_argument("--plan-out", type=Path, default=None,
-                        help="计划草稿路径；默认 <SRC>/plan.draft.json（已存在时写 .new.json）")
+                        help="计划草稿路径；默认 <SRC>/plan.draft.json（已存在时写 .new.json / .new2.json）")
     parser.add_argument("--no-recursive", dest="recursive", action="store_false",
                         help="只处理根目录这一层")
+    parser.add_argument("--include-dir", dest="include_dir", action="append",
+                        default=[], metavar="NAME",
+                        help="把默认跳过的目录名（如 assets、07-附件）重新纳入扫描，可重复")
     parser.add_argument("-v", "--verbose", action="store_true", help="逐件打印结果")
     parser.add_argument("-q", "--quiet", action="store_true", help="只打印汇总")
     parser.set_defaults(recursive=True)
@@ -533,6 +572,18 @@ def _resolve_tools(args, has_pdf: bool, has_html: bool, parser) -> tuple:
     return pdf, html
 
 
+def _next_plan_path(base: Path, force: bool) -> Path:
+    """不覆盖已有的计划草稿：存在就退到 .new.json / .new2.json …，不冲掉人工填的 topic。"""
+    if force or not base.exists():
+        return base
+    candidate = base.with_name(base.stem + ".new" + base.suffix)
+    index = 2
+    while candidate.exists():
+        candidate = base.with_name("%s.new%d%s" % (base.stem, index, base.suffix))
+        index += 1
+    return candidate
+
+
 def main(argv: Optional[list] = None) -> int:
     _relax_output_encoding()
     parser = build_parser()
@@ -547,7 +598,8 @@ def main(argv: Optional[list] = None) -> int:
         return 2
     src = src.resolve()
 
-    items = discover(src, args.recursive)
+    skip = DEFAULT_SKIP_DIRS - {name.strip().lower() for name in args.include_dir}
+    items = discover(src, args.recursive, skip)
     if not items:
         print("没找到 pdf/html/md：%s" % src, file=sys.stderr)
         return 2
@@ -595,7 +647,7 @@ def main(argv: Optional[list] = None) -> int:
 
     if args.check:
         return _check_report(src, items, pending_pdf, pending_html, reuse,
-                             ledger, stamp_pdf, stamp_html)
+                             ledger, stamp_pdf, stamp_html, skip, records)
 
     started = time.time()
     results = []
@@ -603,6 +655,7 @@ def main(argv: Optional[list] = None) -> int:
            "pdf_python": pdf_python, "html_python": html_python,
            "backend": args.backend, "force": args.force,
            "convert_timeout": args.convert_timeout,
+           "known": set(records),
            "pdf_log": src / ".ingest" / "pdf2md.jsonl"}
 
     if pdf_entry:
@@ -659,9 +712,7 @@ def main(argv: Optional[list] = None) -> int:
     append_ledger(ledger, rows)
 
     plan = build_plan(src, results, stamp_pdf, stamp_html)
-    plan_path = args.plan_out or (src / "plan.draft.json")
-    if plan_path.exists() and not args.force:
-        plan_path = plan_path.with_name(plan_path.stem + ".new.json")
+    plan_path = _next_plan_path(args.plan_out or (src / "plan.draft.json"), args.force)
     _atomic_write_text(plan_path, json.dumps(plan, ensure_ascii=False, indent=2) + "\n")
 
     _print_summary(results, failed, plan, plan_path, time.time() - started)
@@ -672,13 +723,18 @@ def main(argv: Optional[list] = None) -> int:
 
 
 def _check_report(src, items, pending_pdf, pending_html, reuse,
-                  ledger, stamp_pdf, stamp_html) -> int:
+                  ledger, stamp_pdf, stamp_html, skip, records) -> int:
     counts = {"pdf": 0, "html": 0, "md": 0}
     for item in items:
         counts[item.kind] += 1
     print("源目录：%s" % src)
     print("扫描：%d 个文件（pdf %d / html %d / md %d）"
           % (len(items), counts["pdf"], counts["html"], counts["md"]))
+    skipped = find_skipped_dirs(src, skip)
+    if skipped:
+        more = " 等 %d 个" % len(skipped) if len(skipped) > 10 else ""
+        print("跳过目录：%s%s（默认不当语料，需要时用 --include-dir 纳入）"
+              % ("、".join(skipped[:10]), more))
     print("工具：pdf2md %s%s，html2md %s%s"
           % (stamp_pdf or "未使用", "" if not pending_pdf else "（有 %d 件待转）" % len(pending_pdf),
              stamp_html or "未使用",
@@ -688,6 +744,15 @@ def _check_report(src, items, pending_pdf, pending_html, reuse,
         print("图片型待人工：%d 件（静态转换拿不到正文）" % len(manual))
         for item in manual:
             print("  - %s" % item.rel)
+    unconfirmed = [item for item in pending_html
+                   if item.target.exists() and item.rel not in records
+                   and item not in manual]
+    if unconfirmed:
+        print("同名 md 未经台账确认：%d 件（实际运行不会覆盖，确认后加 --force）"
+              % len(unconfirmed))
+        for item in unconfirmed:
+            print("  - %s" % item.rel)
+    manual = manual + unconfirmed
     reusable = sum(1 for state in reuse.values() if state == "ok")
     blocked = len(reuse) - reusable
     print("台账命中：%d 件（可跳过 %d / 门禁不过 %d；%s）"
@@ -696,7 +761,7 @@ def _check_report(src, items, pending_pdf, pending_html, reuse,
     print("预计：pdf 转换 %d / html 转换 %d / 跳过 %d / 登记 md %d"
           % (len(pending_pdf), len(pending_html) - len(manual), reusable, counts["md"]))
     print("（预检模式，未写任何文件）")
-    return 0
+    return 1 if (manual or blocked) else 0
 
 
 def _print_summary(results, failed, plan, plan_path, seconds) -> None:
